@@ -54,6 +54,7 @@ public partial class RavenDbMessageStore : IMessageInboxHeartbeat
                     (this.LastOwnershipAt && this.LastOwnershipAt >= args.now))) return;
                 this.OwnerId = args.owner;
                 this.LastOwnershipAt = args.owner === 0 ? null : args.now;
+                this.PendingDispatchId = null;
                 """,
             Values =
             {
@@ -103,7 +104,7 @@ public partial class RavenDbMessageStore : IMessageInboxHeartbeat
 
     // The index is only a hint. Check current documents by key and fence the write with
     // their change vectors. Never create missing documents or overwrite their payload.
-    private async Task releaseAsync(IDocumentStore store, string database, Ownership[] candidates,
+    private async Task<Ownership[]> releaseAsync(IDocumentStore store, string database, Ownership[] candidates,
         Func<IncomingMessage, Ownership, bool> eligible, CancellationToken token)
     {
         for (var attempt = 0; ; attempt++)
@@ -111,24 +112,30 @@ public partial class RavenDbMessageStore : IMessageInboxHeartbeat
             token.ThrowIfCancellationRequested();
             using var session = store.OpenAsyncSession(new SessionOptions { Database = database, NoCaching = true });
             var current = await session.LoadAsync<IncomingMessage>(candidates.Select(x => x.Id), token);
+            var missing = new List<Ownership>();
             var pending = false;
             foreach (var candidate in candidates)
             {
-                if (!current.TryGetValue(candidate.Id, out var row) || row == null ||
-                    row.Status != EnvelopeStatus.Incoming || row.OwnerId == 0 || row.OwnerId != candidate.Owner ||
+                if (!current.TryGetValue(candidate.Id, out var row) || row == null)
+                {
+                    missing.Add(candidate);
+                    continue;
+                }
+
+                if (row.Status != EnvelopeStatus.Incoming || row.OwnerId == 0 || row.OwnerId != candidate.Owner ||
                     !matches(session, row, new Envelope { Id = candidate.EnvelopeId, Destination = candidate.Destination }) ||
                     !eligible(row, candidate)) continue;
 
                 session.Advanced.Defer(new PatchCommandData(row.Id, session.Advanced.GetChangeVectorFor(row),
-                    new PatchRequest { Script = "this.OwnerId = 0; this.LastOwnershipAt = null;" }));
+                    new PatchRequest { Script = "this.OwnerId = 0; this.LastOwnershipAt = null; this.PendingDispatchId = null;" }));
                 pending = true;
             }
 
-            if (!pending) return;
+            if (!pending) return missing.ToArray();
             try
             {
                 await session.SaveChangesAsync(token);
-                return;
+                return missing.ToArray();
             }
             catch (ConcurrencyException) when (attempt < 2)
             {

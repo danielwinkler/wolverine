@@ -12,6 +12,8 @@ public class RavenDbOutbox : MessageContext, IRavenDbOutbox
 
     public void Enroll(IAsyncDocumentSession session)
     {
+        if (Transaction is RavenDbEnvelopeTransaction previous)
+            previous.Detach();
         Session = session;
         Transaction = new RavenDbEnvelopeTransaction(session, this);
     }
@@ -22,7 +24,7 @@ public class RavenDbOutbox : MessageContext, IRavenDbOutbox
     /// <param name="cancellation"></param>
     public async Task SaveChangesAsync(CancellationToken cancellation = default)
     {
-        await Session.SaveChangesAsync(cancellation);
+        await RavenDbInboxMarking.SaveChangesAsync(Session, this, cancellation);
         // An explicit flush from user code, so MultiFlushMode governs it (GH-5886)
         await FlushOutgoingMessagesAsync();
     }

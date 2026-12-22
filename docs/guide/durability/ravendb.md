@@ -402,3 +402,21 @@ Keep host clocks synchronized and allow for clock skew, slow saves and heartbeat
 [serverless pass](/guide/serverless) has its own five-minute default and no receiver heartbeat.
 RavenDB change vectors guard updates on one server. They cannot exclude concurrent work on divergent replicas.
 Delivery remains at least once, so handlers should tolerate repeats.
+
+### When the result of a save is unknown
+
+A failed RavenDB save can mean the server committed the business changes and inbox documents but the client
+never received confirmation. Wolverine checks the original keys, ownership and save identifier for immediate
+durable local children in the enlisted database. Only matching documents are released for the next recovery
+poll. Wolverine never reconstructs or resends a child on this path. Successful saves still use one batch
+and the usual flush, with no confirmation read.
+
+The check has a short independent retry budget. If the commit becomes visible later or the database remains
+unavailable, stale recovery is the fallback. With that disabled, work may wait for a drain or node removal.
+Inline calls, HTTP requests and explicit outbox saves still report the original error. A caller retry can
+generate new message IDs, so use a business idempotency key when repeating a request.
+
+This applies to Wolverine's generated transaction middleware and `RavenDbOutbox.SaveChangesAsync()`.
+Direct application calls to the session's save method bypass this check. Regenerate precompiled handlers,
+sagas and HTTP endpoints that call the session directly, including older code generated without a message
+context. Existing callers of `RavenDbInboxMarking.SaveChangesAsync` pick up the change without regeneration.

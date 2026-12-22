@@ -277,13 +277,21 @@ public class inbox_stale_recovery(DatabaseFixture fixture)
     [InlineData(false)]
     public async Task forgotten_child_runs_on_the_live_host(bool scheduled)
     {
-        using var store = fixture.StartRavenStore();
-        var probe = new InboxProbe();
+        using var database = fixture.StartRavenStore();
+        using var store = new DocumentStore { Urls = database.Urls, Database = database.Database };
+        var unavailable = false;
+        store.OnBeforeRequest += (_, args) =>
+        {
+            if (unavailable && args.Url.Contains("bulk_docs")) throw new IOException("release unavailable");
+        };
+        store.Initialize();
+        var probe = new InboxProbe { AfterSave = () => unavailable = true };
         using var host = await probe.Start(store);
         try
         {
             var command = new ProduceLocal(Guid.NewGuid().ToString(), scheduled);
             var failure = await Should.ThrowAsync<IOException>(() => host.MessageBus().InvokeAsync(command));
+            unavailable = false;
             failure.Message.ShouldBe("lost save response");
             using (var read = store.OpenAsyncSession())
             {
@@ -316,6 +324,7 @@ public record LocalChild;
 
 public class InboxProbe : TimeProvider
 {
+    public Action? AfterSave;
     public bool Block;
     public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -339,21 +348,31 @@ public class InboxProbe : TimeProvider
     {
         var host = await Host.CreateDefaultBuilder().UseWolverine(opts =>
         {
-            opts.Services.AddSingleton(store);
-            opts.Services.AddSingleton(this);
-            opts.UseRavenDbPersistence();
-            opts.Policies.AutoApplyTransactions();
-            opts.Durability.Mode = DurabilityMode.Balanced;
-            opts.Durability.ScheduledJobFirstExecution = TimeSpan.FromDays(1);
-            opts.Discovery.DisableConventionalDiscovery().IncludeType(typeof(InboxProbeHandler));
-            opts.PublishMessage<LocalChild>().ToLocalQueue("child");
-            opts.LocalQueue("child").UseDurableInbox().Sequential();
+            Configure(opts, store);
             configure?.Invoke(opts);
         }).StartAsync(Token);
-        Runtime = host.Services.GetRequiredService<IWolverineRuntime>();
+        Attach(host.Services);
+        return host;
+    }
+
+    public void Configure(WolverineOptions opts, IDocumentStore store)
+    {
+        opts.Services.AddSingleton(store);
+        opts.Services.AddSingleton(this);
+        opts.UseRavenDbPersistence();
+        opts.Policies.AutoApplyTransactions();
+        opts.Durability.Mode = DurabilityMode.Balanced;
+        opts.Durability.ScheduledJobFirstExecution = TimeSpan.FromDays(1);
+        opts.Discovery.DisableConventionalDiscovery().IncludeType(typeof(InboxProbeHandler));
+        opts.PublishMessage<LocalChild>().ToLocalQueue("child");
+        opts.LocalQueue("child").UseDurableInbox().Sequential();
+    }
+
+    public void Attach(IServiceProvider services)
+    {
+        Runtime = services.GetRequiredService<IWolverineRuntime>();
         Runtime.DurabilitySettings.Clock = this;
         _agent = (RavenDbDurabilityAgent)((RavenDbMessageStore)Runtime.Storage).BuildAgent(Runtime);
-        return host;
     }
 
     public async Task Poll(IDocumentStore store, bool scheduled = false)
@@ -419,7 +438,9 @@ public static class InboxProbeHandler
         };
         session.Advanced.OnAfterSaveChanges += (_, args) =>
         {
-            if (args.Entity is ProducerEffect) throw new IOException("lost save response");
+            if (args.Entity is not ProducerEffect) return;
+            probe.AfterSave?.Invoke();
+            throw new IOException("lost save response");
         };
         await context.SendAsync(new LocalChild(), new DeliveryOptions
         {

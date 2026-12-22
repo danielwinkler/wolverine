@@ -33,6 +33,7 @@ public partial class RavenDbMessageStore : IMessageInbox, IDeadLetterFaultStorag
                     this.Attempts = $attempts;
                     this.OwnerId = 0;
                     this.LastOwnershipAt = null;
+                    this.PendingDispatchId = null;
                     this.Body = $body;
                 }
             }
@@ -341,6 +342,7 @@ public partial class RavenDbMessageStore : IMessageInbox, IDeadLetterFaultStorag
                 this.Status = args.handled;
                 this.OwnerId = args.owner;
                 this.LastOwnershipAt = null;
+                this.PendingDispatchId = null;
                 this.KeepUntil = args.expires;
                 this["@metadata"]["@expires"] = args.expires;
                 """,
@@ -364,6 +366,7 @@ public partial class RavenDbMessageStore : IMessageInbox, IDeadLetterFaultStorag
             {
                 m.OwnerId = 0;
                 m.LastOwnershipAt = null;
+                m.PendingDispatchId = null;
             }
             """;
 

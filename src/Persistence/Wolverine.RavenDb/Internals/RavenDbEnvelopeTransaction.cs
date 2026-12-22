@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using Raven.Client.Documents.Session;
 using Raven.Client.Exceptions.Documents.Session;
 using Wolverine.Persistence.Durability;
@@ -18,20 +19,17 @@ public class RavenDbEnvelopeTransaction : IEnvelopeTransaction
 
     public RavenDbEnvelopeTransaction(IAsyncDocumentSession session, MessageContext context)
     {
-        if (context.Storage is RavenDbMessageStore store)
-        {
-            _store = store;
-            _nodeId = context.Runtime.Options.Durability.AssignedNodeNumber;
-            _outgoingOwnerId = context.Runtime.Options.Durability.OutgoingOwnerId;
-        }
-        else
-        {
-            throw new InvalidOperationException(
-                "This Wolverine application is not using RavenDb as the backing message persistence");
-        }
+        _store = context.Storage as RavenDbMessageStore ??
+                 context.Runtime.Stores.AllStores().OfType<RavenDbMessageStore>()
+                     .SingleOrDefault(x => x.Owns(session.Advanced.DocumentStore)) ??
+                 throw new InvalidOperationException(
+                     "This Wolverine application is not using RavenDb as the backing message persistence");
+        _nodeId = context.Runtime.Options.Durability.AssignedNodeNumber;
+        _outgoingOwnerId = context.Runtime.Options.Durability.OutgoingOwnerId;
 
         _context = context;
         Session = session;
+        Session.Advanced.ExternalState[SessionKey] = this;
         Session.Advanced.OnBeforeStore += startOwnershipClock;
     }
 
@@ -141,14 +139,74 @@ public class RavenDbEnvelopeTransaction : IEnvelopeTransaction
         return new OutgoingMessage(envelope) { OwnerId = _outgoingOwnerId };
     }
 
-    public Task PersistIncomingAsync(Envelope envelope)
+    internal const string SessionKey = "Wolverine.RavenDb.EnlistedTransaction";
+    private readonly List<RavenDbMessageStore.Ownership> _dispatches = new();
+    private Guid? _attempt;
+
+    public async Task PersistIncomingAsync(Envelope envelope)
     {
-        return _store.StoreIncomingAsync(Session, envelope);
+        var child = await _store.StoreIncomingAsync(Session, envelope);
+        if (!child.LastOwnershipAt.HasValue) return;
+        if (child.OwnerId != _nodeId || !envelope.IsFromLocalDurableQueue() ||
+            child.ReceivedAt?.Scheme != TransportConstants.Local ||
+            (_context.Envelope is { } parent && child.Id == _store.IdentityFor(parent))) return;
+
+        child.PendingDispatchId = _attempt ??= Guid.NewGuid();
+        _dispatches.Add(new RavenDbMessageStore.Ownership(child.Id, child.EnvelopeId, child.ReceivedAt, child.OwnerId, null));
+    }
+
+    internal async Task SaveChangesAsync(CancellationToken cancellation)
+    {
+        try
+        {
+            await Session.SaveChangesAsync(cancellation).ConfigureAwait(false);
+        }
+        catch (Exception) when (_attempt.HasValue)
+        {
+            // An exception, including one from a client callback, cannot tell us whether the
+            // server committed. Never flush a child once we have attempted to release it.
+            try
+            {
+                var ids = _dispatches.Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var envelope in _context.Outstanding)
+                {
+                    if (envelope.IsFromLocalDurableQueue() && ids.Contains(_store.IdentityFor(envelope)))
+                        envelope.LeftInInboxForRecovery = true;
+                }
+
+                await _store.ReconcileAsync(Session, _attempt.Value, _dispatches, _context.Runtime.Cancellation);
+            }
+            catch (Exception error)
+            {
+                _context.Runtime.Logger.LogWarning("RavenDB reconciliation for {Attempt} failed with {Error}",
+                    _attempt, error.GetType().Name);
+            }
+
+            throw;
+        }
+        finally
+        {
+            retire();
+        }
+    }
+
+    private void retire()
+    {
+        _dispatches.Clear();
+        _attempt = null;
+    }
+
+    internal void Detach()
+    {
+        Session.Advanced.OnBeforeStore -= startOwnershipClock;
+        retire();
+        if (Session.Advanced.ExternalState.TryGetValue(SessionKey, out var current) && ReferenceEquals(current, this))
+            Session.Advanced.ExternalState.Remove(SessionKey);
     }
 
     public ValueTask RollbackAsync()
     {
-        Session.Advanced.OnBeforeStore -= startOwnershipClock;
+        Detach();
         return ValueTask.CompletedTask;
     }
 }

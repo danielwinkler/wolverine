@@ -33,7 +33,7 @@ public static class RavenDbInboxMarking
     {
         try
         {
-            await session.SaveChangesAsync(cancellation).ConfigureAwait(false);
+            await SaveChangesAsync(session, cancellation).ConfigureAwait(false);
         }
         catch (JavaScriptException e) when (context.Envelope != null &&
                                              e.Message.Contains(HandledElsewhereMarker, StringComparison.Ordinal))
@@ -42,6 +42,15 @@ public static class RavenDbInboxMarking
         }
 
         AfterCommit(context);
+    }
+
+    // A chain with no MessageContext variable can still have an enlisted session.
+    public static Task SaveChangesAsync(IAsyncDocumentSession session, CancellationToken cancellation)
+    {
+        return session.Advanced.ExternalState.TryGetValue(RavenDbEnvelopeTransaction.SessionKey, out var value)
+               && value is RavenDbEnvelopeTransaction transaction
+            ? transaction.SaveChangesAsync(cancellation)
+            : session.SaveChangesAsync(cancellation);
     }
 
     /// <summary>
@@ -166,7 +175,7 @@ internal class SagaSaveChangesFrame : AsyncFrame
 }
 
 /// <summary>
-/// GH-6829. The commit of a handler's session, through <see cref="RavenDbInboxMarking.SaveChangesAsync" /> so a refused
+/// GH-6829. The commit of a handler's session, through <see cref="RavenDbInboxMarking.SaveChangesAsync(IAsyncDocumentSession, MessageContext, CancellationToken)" /> so a refused
 /// inbox mark discards the message instead of failing it
 /// </summary>
 internal sealed class SaveChangesFrame : AsyncFrame, ICommitFrame
@@ -199,7 +208,7 @@ internal sealed class SaveChangesFrame : AsyncFrame, ICommitFrame
         if (context == null)
         {
             writer.Write(
-                $"await {session.Usage}.{nameof(IAsyncDocumentSession.SaveChangesAsync)}({cancellation.Usage}).ConfigureAwait(false);");
+                $"await {typeof(RavenDbInboxMarking).FullNameInCode()}.{nameof(RavenDbInboxMarking.SaveChangesAsync)}({session.Usage}, {cancellation.Usage}).ConfigureAwait(false);");
             return;
         }
 
@@ -217,13 +226,13 @@ internal sealed class SaveChangesFrame : AsyncFrame, ICommitFrame
 
     /// <summary>
     /// GH-6841. The F# form of <see cref="WriteSave" />, through the same handled-elsewhere fence
-    /// (<see cref="RavenDbInboxMarking.SaveChangesAsync" />) when there is a message context
+    /// (<see cref="RavenDbInboxMarking.SaveChangesAsync(IAsyncDocumentSession, MessageContext, CancellationToken)" />) when there is a message context
     /// </summary>
     internal static void WriteFSharpSave(GeneratedMethod method, ISourceWriter writer, Variable session,
         Variable? context, Variable cancellation)
     {
         var call = context == null
-            ? $"{session.FSharpUsage}.{nameof(IAsyncDocumentSession.SaveChangesAsync)}({cancellation.FSharpUsage})"
+            ? $"{typeof(RavenDbInboxMarking).FSharpName()}.{nameof(RavenDbInboxMarking.SaveChangesAsync)}({session.FSharpUsage}, {cancellation.FSharpUsage})"
             : $"{typeof(RavenDbInboxMarking).FSharpName()}.{nameof(RavenDbInboxMarking.SaveChangesAsync)}({session.FSharpUsage}, {context.FSharpUsage}, {cancellation.FSharpUsage})";
 
         writer.Write(RavenDbFSharp.Await(method, call));

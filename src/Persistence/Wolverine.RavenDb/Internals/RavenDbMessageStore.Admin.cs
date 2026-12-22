@@ -128,6 +128,7 @@ update
 {{
     m.OwnerId = 0;
     m.LastOwnershipAt = null;
+    m.PendingDispatchId = null;
 }}",
             WaitForNonStaleResults = true,
             WaitForNonStaleResultsTimeout = 10.Seconds()
@@ -160,6 +161,7 @@ update
 {{
     m.OwnerId = 0;
     m.LastOwnershipAt = null;
+    m.PendingDispatchId = null;
 }}";
 
         var op1 = await _store.Operations.SendAsync(new PatchByQueryOperation(new IndexQuery

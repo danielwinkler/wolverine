@@ -38,9 +38,14 @@ public class IncomingMessage
     public int OwnerId { get; set; }
     public DateTimeOffset? LastOwnershipAt { get; set; }
 
+    // Identifies the save that owns the pending in-memory handoff. A new owner,
+    // even the same node taking custody again, must never inherit this proof.
+    public Guid? PendingDispatchId { get; set; }
+
     internal void Assign(int owner, DateTimeOffset now)
     {
         OwnerId = owner;
+        PendingDispatchId = null;
         LastOwnershipAt = owner != 0 && Status == EnvelopeStatus.Incoming ? now : null;
     }
 
