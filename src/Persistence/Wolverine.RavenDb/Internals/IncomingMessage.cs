@@ -42,6 +42,9 @@ public class IncomingMessage
     // even the same node taking custody again, must never inherit this proof.
     public Guid? PendingDispatchId { get; set; }
 
+    // Only the handler's own fenced commit (or eager insert) can prove this delivery applied.
+    public Guid? HandledByAttempt { get; set; }
+
     internal void Assign(int owner, DateTimeOffset now)
     {
         OwnerId = owner;

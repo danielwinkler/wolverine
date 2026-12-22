@@ -50,11 +50,11 @@ public partial class RavenDbMessageStore : IMessageInboxHeartbeat
                 if (this["@metadata"]["@collection"] !== args.collection ||
                     this.EnvelopeId !== args.id || this.ReceivedAt !== args.destination ||
                     this.Status !== args.incoming) return;
-                if (args.heartbeat && (this.OwnerId !== args.owner ||
-                    (this.LastOwnershipAt && this.LastOwnershipAt >= args.now))) return;
+                if (args.heartbeat && this.OwnerId !== args.owner) return;
+                this.PendingDispatchId = null;
+                if (args.heartbeat && this.LastOwnershipAt && this.LastOwnershipAt >= args.now) return;
                 this.OwnerId = args.owner;
                 this.LastOwnershipAt = args.owner === 0 ? null : args.now;
-                this.PendingDispatchId = null;
                 """,
             Values =
             {

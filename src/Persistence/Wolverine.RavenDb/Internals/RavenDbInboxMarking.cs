@@ -41,7 +41,11 @@ public static class RavenDbInboxMarking
             throw new DuplicateIncomingEnvelopeException(context.Envelope);
         }
 
-        AfterCommit(context);
+        if (context.Transaction is RavenDbEnvelopeTransaction transaction &&
+            ReferenceEquals(transaction.Session, session))
+        {
+            transaction.AfterCommit();
+        }
     }
 
     // A chain with no MessageContext variable can still have an enlisted session.

@@ -17,6 +17,9 @@ internal sealed class DeadLetterFaults : IEnvelopeTransaction
     /// <summary>Set by the store once the faults were written in the dead letter's transaction</summary>
     public bool Written { get; set; }
 
+    /// <summary>The inbox was already settled, so there is no dead letter to publish faults for.</summary>
+    public bool AlreadyHandled { get; set; }
+
     /// <summary>Test seam: fail the move after its statements ran, so the transaction rolls back</summary>
     public bool FailBeforeCommit { get; set; }
 

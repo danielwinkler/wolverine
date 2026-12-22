@@ -70,6 +70,13 @@ internal class MoveToErrorQueue : IContinuation
             lifecycle.Envelope.DeadLetterFaults = null;
         }
 
+        if (deadLetterFaults is { AlreadyHandled: true })
+        {
+            await lifecycle.CompleteAsync();
+            lifecycle.CompletionTrackerFor(runtime).DiscardedEnvelope(lifecycle.Envelope);
+            return;
+        }
+
         if (faults is null)
         {
             // Not a message context: auto-publish Fault<T> if opted in, best-effort, after the move. Never throws.

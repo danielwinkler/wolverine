@@ -87,6 +87,53 @@ public class inbox_stale_recovery(DatabaseFixture fixture)
     }
 
     [Fact]
+    public async Task integer_status_heartbeat_and_claim_respect_current_identity_and_clock()
+    {
+        using var database = fixture.StartRavenStore();
+        using var store = new DocumentStore { Urls = database.Urls, Database = database.Database };
+        store.Conventions.SaveEnumsAsIntegers = true;
+        store.Initialize();
+        var clock = new InboxProbe();
+        var options = new WolverineOptions();
+        options.Durability.Clock = clock;
+        var inbox = new RavenDbMessageStore(store, options);
+        var envelope = owned();
+        await inbox.StoreIncomingAsync(envelope);
+        var id = inbox.IdentityFor(envelope);
+        var received = clock.Now;
+        clock.Now = received.AddHours(1);
+        var other = owned();
+        other.Id = envelope.Id;
+        other.Destination = new Uri("local://wrong/");
+        await inbox.RestartStaleClockAsync(42, [other]);
+        using (var read = store.OpenAsyncSession())
+        {
+            (await read.LoadAsync<IncomingMessage>(id, Token)).LastOwnershipAt.ShouldBe(received);
+        }
+
+        await inbox.RestartStaleClockAsync(42, [envelope]);
+        clock.Now = received;
+        await inbox.RestartStaleClockAsync(42, [envelope]);
+        using (var read = store.OpenAsyncSession())
+        {
+            (await read.LoadAsync<IncomingMessage>(id, Token)).LastOwnershipAt.ShouldBe(received.AddHours(1));
+        }
+
+        await inbox.ReassignIncomingAsync(0, [envelope]);
+        var stale = await inbox.LoadPageOfGloballyOwnedIncomingAsync(envelope.Destination!, 10);
+        envelope.Attempts = 9;
+        await inbox.IncrementIncomingEnvelopeAttemptsAsync(envelope);
+        var claimed = (await inbox.TryClaimIncomingAsync(43, stale)).Single();
+        claimed.Attempts.ShouldBe(9);
+        claimed.OwnerId.ShouldBe(43);
+        claimed.Store.ShouldBeSameAs(inbox);
+        await inbox.MarkIncomingEnvelopeAsHandledAsync(claimed);
+        await inbox.RestartStaleClockAsync(43, [claimed]);
+        using var check = store.OpenAsyncSession();
+        (await check.LoadAsync<IncomingMessage>(id, Token)).LastOwnershipAt.ShouldBeNull();
+    }
+
+    [Fact]
     public async Task pass_counts_and_loads_only_eligible_ids()
     {
         using var store = fixture.StartRavenStore();
@@ -324,6 +371,9 @@ public record LocalChild;
 
 public class InboxProbe : TimeProvider
 {
+    public Envelope? Parent;
+    public int ParentExecutions;
+    public readonly TaskCompletionSource OtherOutput = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Action? AfterSave;
     public bool Block;
     public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -431,7 +481,7 @@ public static class InboxProbeHandler
         await session.StoreAsync(new ProducerEffect(command.Id));
         session.Advanced.OnBeforeStore += (_, args) =>
         {
-            if (args.Entity is not IncomingMessage child) return;
+            if (args.Entity is not IncomingMessage child || child.Status == EnvelopeStatus.Handled) return;
             probe.Key = child.Id;
             probe.ChildId = child.EnvelopeId;
             probe.Destination = child.ReceivedAt;

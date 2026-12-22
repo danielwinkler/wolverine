@@ -68,43 +68,61 @@ public partial class RavenDbMessageStore : IMessageInbox, IDeadLetterFaultStorag
         await session.SaveChangesAsync();
     }
 
-    public async Task MoveToDeadLetterStorageAsync(Envelope envelope, Exception? exception)
+    public Task MoveToDeadLetterStorageAsync(Envelope envelope, Exception? exception)
+        => moveToDeadLetterAsync(envelope, exception, null);
+
+    Task IDeadLetterFaultStorage.MoveToDeadLetterStorageAsync(Envelope envelope, Exception? exception,
+        DeadLetterFaults faults) => moveToDeadLetterAsync(envelope, exception, faults);
+
+    private async Task moveToDeadLetterAsync(Envelope envelope, Exception? exception, DeadLetterFaults? faults)
     {
-        using var session = _store.OpenAsyncSession();
-        await stageDeadLetterMoveAsync(session, envelope, exception);
-        await session.SaveChangesAsync();
+        // A competing execution may have committed between the failure and its policy.
+        // Couple deletion to the version we inspected, in the same batch as the letter and faults.
+        var id = _identity(envelope);
+        for (var attempt = 0; ; attempt++)
+        {
+            using var session = _store.OpenAsyncSession(new SessionOptions { NoCaching = true });
+            var current = await session.LoadAsync<IncomingMessage>(id);
+            if (current?.Status == EnvelopeStatus.Handled)
+            {
+                if (faults != null) faults.AlreadyHandled = true;
+                return;
+            }
+
+            if (current != null) session.Delete(id, session.Advanced.GetChangeVectorFor(current));
+            await stageDeadLetterAsync(session, envelope, exception);
+            if (faults != null)
+            {
+                foreach (var outgoing in faults.Outgoing)
+                {
+                    await session.StoreAsync(new OutgoingMessage(outgoing) { OwnerId = _options.Durability.OutgoingOwnerId });
+                }
+
+                foreach (var incoming in faults.Incoming) await StoreIncomingAsync(session, incoming);
+                faults.AssertCanCommit();
+            }
+
+            try
+            {
+                await session.SaveChangesAsync();
+            }
+            catch (ConcurrencyException) when (attempt < 2)
+            {
+                continue;
+            }
+
+            if (faults != null)
+            {
+                foreach (var outgoing in faults.Outgoing) outgoing.WasPersistedInOutbox = true;
+                faults.Written = true;
+            }
+
+            return;
+        }
     }
 
-    /// <summary>
-    /// GH-5554. The dead-letter move and the dead letter's durable faults in one session, which RavenDB saves as one
-    /// batch
-    /// </summary>
-    async Task IDeadLetterFaultStorage.MoveToDeadLetterStorageAsync(Envelope envelope, Exception? exception,
-        DeadLetterFaults faults)
+    private async Task stageDeadLetterAsync(IAsyncDocumentSession session, Envelope envelope, Exception? exception)
     {
-        using var session = _store.OpenAsyncSession();
-        await stageDeadLetterMoveAsync(session, envelope, exception);
-
-        foreach (var outgoing in faults.Outgoing)
-        {
-            await session.StoreAsync(new OutgoingMessage(outgoing) { OwnerId = _options.Durability.OutgoingOwnerId });
-        }
-
-        foreach (var incoming in faults.Incoming)
-        {
-            await StoreIncomingAsync(session, incoming);
-        }
-
-        faults.AssertCanCommit();
-        await session.SaveChangesAsync();
-
-        foreach (var outgoing in faults.Outgoing) outgoing.WasPersistedInOutbox = true;
-        faults.Written = true;
-    }
-
-    private async Task stageDeadLetterMoveAsync(IAsyncDocumentSession session, Envelope envelope, Exception? exception)
-    {
-        session.Delete(_identity(envelope));
         var dlq = new DeadLetterMessage(envelope, exception, _options.Durability.DeadLetterFingerprinter, _options.Durability.Clock)
         {
             // GH-6153. Includes the destination under MessageIdentity.IdAndDestination
@@ -318,18 +336,18 @@ public partial class RavenDbMessageStore : IMessageInbox, IDeadLetterFaultStorag
     /// GH-6824. The same mark as <see cref="MarkIncomingEnvelopeAsHandledAsync(Envelope)"/>, as a command for the
     /// handler's own session to save with its work, so the envelope is Handled exactly when that work is committed
     /// </summary>
-    internal ICommandData BuildMarkAsHandledCommand(Envelope envelope)
+    internal ICommandData BuildMarkAsHandledCommand(Envelope envelope, Guid attempt)
     {
-        return new PatchCommandData(_identity(envelope), null, buildMarkAsHandledPatch(fenced: true));
+        return new PatchCommandData(_identity(envelope), null, buildMarkAsHandledPatch(attempt));
     }
 
     // A document that is already Handled is left alone, so its KeepUntil still tells one execution's mark from another's.
     // GH-6829: fenced, the mark that rides a handler's own save refuses instead, which fails the whole batch and rolls the
     // handler's work back: another execution already finished this message. The handler's own Eager Handled document
     // never meets the fence, because that execution queues no mark (RavenDbEnvelopeTransaction.QueueInboxMark)
-    private PatchRequest buildMarkAsHandledPatch(bool fenced = false)
+    private PatchRequest buildMarkAsHandledPatch(Guid? attempt = null)
     {
-        var handledAlready = fenced
+        var handledAlready = attempt.HasValue
             ? $"if (this.Status === args.handled) throw '{RavenDbInboxMarking.HandledElsewhereMarker}';"
             : "if (this.Status === args.handled) return;";
 
@@ -340,6 +358,7 @@ public partial class RavenDbMessageStore : IMessageInbox, IDeadLetterFaultStorag
                 """ + handledAlready + """
 
                 this.Status = args.handled;
+                this.HandledByAttempt = args.attempt;
                 this.OwnerId = args.owner;
                 this.LastOwnershipAt = null;
                 this.PendingDispatchId = null;
@@ -349,6 +368,7 @@ public partial class RavenDbMessageStore : IMessageInbox, IDeadLetterFaultStorag
             Values =
             {
                 ["collection"] = _store.Conventions.GetCollectionName(typeof(IncomingMessage)),
+                ["attempt"] = attempt?.ToString(),
                 ["handled"] = _store.Conventions.SaveEnumsAsIntegers ? (int)EnvelopeStatus.Handled : nameof(EnvelopeStatus.Handled),
                 ["owner"] = TransportConstants.AnyNode,
                 ["expires"] = _options.Durability.Clock.GetUtcNow().Add(KeepAfterMessageHandling)

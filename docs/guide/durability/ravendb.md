@@ -420,3 +420,10 @@ This applies to Wolverine's generated transaction middleware and `RavenDbOutbox.
 Direct application calls to the session's save method bypass this check. Regenerate precompiled handlers,
 sagas and HTTP endpoints that call the session directly, including older code generated without a message
 context. Existing callers of `RavenDbInboxMarking.SaveChangesAsync` pick up the change without regeneration.
+
+For a queued delivery, Wolverine also checks the parent document. Only a `Handled` marker written by
+this save proves the delivery committed. In that case Wolverine logs the original exception at error level,
+settles the delivery, and flushes unrelated outputs. The local children stay on the recovery path.
+A client callback may have failed even though RavenDB committed the batch. Monitor those errors separately.
+Without proof the normal error policy applies. A late move to dead letter storage preserves an existing
+`Handled` record.

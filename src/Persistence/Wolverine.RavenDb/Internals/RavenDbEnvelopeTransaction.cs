@@ -77,7 +77,8 @@ public class RavenDbEnvelopeTransaction : IEnvelopeTransaction
         // GH-5045: only when this store holds the document
         if (!envelope.InboxRowIsIn(_store, _context.Runtime.Storage)) return;
 
-        Session.Advanced.Defer(_store.BuildMarkAsHandledCommand(envelope));
+        _parent = new RavenDbMessageStore.Parent(_store.IdentityFor(envelope), envelope.Id, envelope.Destination);
+        Session.Advanced.Defer(_store.BuildMarkAsHandledCommand(envelope, _attempt ??= Guid.NewGuid()));
         InboxMarkQueued = true;
     }
 
@@ -106,7 +107,9 @@ public class RavenDbEnvelopeTransaction : IEnvelopeTransaction
                 return false;
             }
 
-            await _store.StoreIncomingAsync(Session, copy, mustNotExist: true);
+            var eager = await _store.StoreIncomingAsync(Session, copy, mustNotExist: true);
+            eager.HandledByAttempt = _attempt ??= Guid.NewGuid();
+            _parent = new RavenDbMessageStore.Parent(eager.Id, eager.EnvelopeId, eager.ReceivedAt);
             envelope.WasPersistedInInbox = true;
             envelope.Status = EnvelopeStatus.Handled;
             return true;
@@ -142,6 +145,7 @@ public class RavenDbEnvelopeTransaction : IEnvelopeTransaction
     internal const string SessionKey = "Wolverine.RavenDb.EnlistedTransaction";
     private readonly List<RavenDbMessageStore.Ownership> _dispatches = new();
     private Guid? _attempt;
+    private RavenDbMessageStore.Parent? _parent;
 
     public async Task PersistIncomingAsync(Envelope envelope)
     {
@@ -161,7 +165,7 @@ public class RavenDbEnvelopeTransaction : IEnvelopeTransaction
         {
             await Session.SaveChangesAsync(cancellation).ConfigureAwait(false);
         }
-        catch (Exception) when (_attempt.HasValue)
+        catch (Exception failure) when (_attempt.HasValue)
         {
             // An exception, including one from a client callback, cannot tell us whether the
             // server committed. Never flush a child once we have attempted to release it.
@@ -174,7 +178,17 @@ public class RavenDbEnvelopeTransaction : IEnvelopeTransaction
                         envelope.LeftInInboxForRecovery = true;
                 }
 
-                await _store.ReconcileAsync(Session, _attempt.Value, _dispatches, _context.Runtime.Cancellation);
+                var applied = await _store.ReconcileAsync(Session, _attempt.Value, _parent, _dispatches,
+                    _context.Runtime.Cancellation);
+                if (applied && _context.Channel is not (null or InvocationCallback))
+                {
+                    // The marker proves the batch committed, not that every client callback succeeded.
+                    // Report the error, settle this delivery and let the normal pipeline flush other outputs.
+                    _context.Runtime.Logger.LogError(failure,
+                        "RavenDB save {Attempt} reported an error after committing delivery {EnvelopeId}. Check client callbacks",
+                        _attempt, _parent!.EnvelopeId);
+                    return;
+                }
             }
             catch (Exception error)
             {
@@ -194,6 +208,7 @@ public class RavenDbEnvelopeTransaction : IEnvelopeTransaction
     {
         _dispatches.Clear();
         _attempt = null;
+        _parent = null;
     }
 
     internal void Detach()
